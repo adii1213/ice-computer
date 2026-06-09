@@ -1,0 +1,650 @@
+import express from "express";
+import fs from "fs";
+import path from "path";
+import { createServer as createViteServer } from "vite";
+import { GoogleGenAI } from "@google/genai";
+import dotenv from "dotenv";
+
+dotenv.config();
+
+const app = express();
+app.use(express.json());
+
+const PORT = 3000;
+const DB_FILE = path.join(process.cwd(), "ice_data.json");
+
+// Initiate Gemini client helper safely
+const initGemini = () => {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    console.warn("WARNING: GEMINI_API_KEY environment variable is not set correctly. AI features may fall back to local rule-based mock responses.");
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey: apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      }
+    }
+  });
+};
+
+const ai = initGemini();
+
+// Model selection as per gemini-api directives: Use gemini-3.5-flash for basic text/JSON jobs
+const GEMINI_MODEL = "gemini-3.5-flash";
+
+// DEFAULT DATA ENGINE FOR ICE MANAGEMENT SYSTEM
+const seedCourses: any[] = [];
+const seedBatches: any[] = [];
+const seedStudents: any[] = [];
+const seedReceipts: any[] = [];
+const seedAttendance: any[] = [];
+const seedPCs: any[] = [];
+const seedSalaries: any[] = [];
+const seedTeachers: any[] = [];
+
+// Read DB or Initialize
+function readDB() {
+  try {
+    if (fs.existsSync(DB_FILE)) {
+      const text = fs.readFileSync(DB_FILE, "utf-8");
+      const db = JSON.parse(text);
+      let updated = false;
+      if (!db.salaries) {
+        db.salaries = seedSalaries;
+        updated = true;
+      }
+      if (!db.teachers) {
+        db.teachers = seedTeachers;
+        updated = true;
+      }
+      if (!db.closedDates) {
+        db.closedDates = [];
+        updated = true;
+      }
+      if (updated) {
+        writeDB(db);
+      }
+      return db;
+    }
+  } catch (e) {
+    console.error("Error loading JSON database. Initializing with seeded state...", e);
+  }
+
+  const initial = {
+    courses: seedCourses,
+    batches: seedBatches,
+    students: seedStudents,
+    receipts: seedReceipts,
+    attendance: seedAttendance,
+    pcs: seedPCs,
+    salaries: seedSalaries,
+    teachers: seedTeachers,
+    closedDates: []
+  };
+  writeDB(initial);
+  return initial;
+}
+
+function writeDB(data: any) {
+  try {
+    fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), "utf-8");
+  } catch (e) {
+    console.error("Failed to write to JSON db:", e);
+  }
+}
+
+// REST API PATHS
+app.get("/api/database", (req, res) => {
+  const db = readDB();
+  res.json(db);
+});
+
+// 1. COURSES
+app.post("/api/courses", (req, res) => {
+  const db = readDB();
+  const newCourse = {
+    id: "c-" + Date.now(),
+    name: req.body.name || "New Course",
+    code: req.body.code || "CODE-X",
+    durationMonths: Number(req.body.durationMonths) || 1,
+    totalFees: Number(req.body.totalFees) || 0,
+    subjects: req.body.subjects || []
+  };
+  db.courses.push(newCourse);
+  writeDB(db);
+  res.json(newCourse);
+});
+
+app.put("/api/courses/:id", (req, res) => {
+  const db = readDB();
+  const idx = db.courses.findIndex((c: any) => c.id === req.params.id);
+  if (idx !== -1) {
+    db.courses[idx] = { ...db.courses[idx], ...req.body };
+    writeDB(db);
+    res.json(db.courses[idx]);
+  } else {
+    res.status(404).json({ error: "Course not found" });
+  }
+});
+
+// 2. BATCHES
+app.post("/api/batches", (req, res) => {
+  const db = readDB();
+  const newBatch = {
+    id: "b-" + Date.now(),
+    name: req.body.name || "New Batch",
+    timeSlot: req.body.timeSlot || "09:00 AM - 11:00 AM",
+    instructor: req.body.instructor || "Instructor",
+    maxSeats: Number(req.body.maxSeats) || 20
+  };
+  db.batches.push(newBatch);
+  writeDB(db);
+  res.json(newBatch);
+});
+
+// 3. STUDENTS (Core operations)
+app.post("/api/students", (req, res) => {
+  const db = readDB();
+  const count = db.students.length + 1;
+  const rollNo = `ICE-2026-${count.toString().padStart(3, "0")}`;
+  const newStudent = {
+    id: "s-" + Date.now(),
+    rollNo,
+    name: req.body.name,
+    fatherName: req.body.fatherName || "",
+    phone: req.body.phone || "",
+    email: req.body.email || "",
+    admissionDate: req.body.admissionDate || new Date().toISOString().split("T")[0],
+    courseId: req.body.courseId,
+    batchId: req.body.batchId,
+    status: req.body.status || "Active",
+    pcNumber: req.body.pcNumber || "",
+    grades: req.body.grades || { theory: 0, practical: 0, viva: 0, remarks: "" }
+  };
+  
+  db.students.push(newStudent);
+
+  // If a PC is assigned during creation, update PC list in DB
+  if (newStudent.pcNumber) {
+    const pcIdx = db.pcs.findIndex((p: any) => p.id === newStudent.pcNumber);
+    if (pcIdx !== -1) {
+      db.pcs[pcIdx].status = "In-Use";
+      db.pcs[pcIdx].currentStudentId = newStudent.id;
+    }
+  }
+
+  writeDB(db);
+  res.json(newStudent);
+});
+
+app.put("/api/students/:id", (req, res) => {
+  const db = readDB();
+  const idx = db.students.findIndex((s: any) => s.id === req.params.id);
+  if (idx !== -1) {
+    const oldStudent = db.students[idx];
+    const updatedStudent = { ...oldStudent, ...req.body };
+    
+    // Manage state changes of Lab PC assignment
+    if (oldStudent.pcNumber !== updatedStudent.pcNumber) {
+      // Clear old system
+      if (oldStudent.pcNumber) {
+        const oldPcIdx = db.pcs.findIndex((p: any) => p.id === oldStudent.pcNumber);
+        if (oldPcIdx !== -1) {
+          db.pcs[oldPcIdx].status = "Available";
+          db.pcs[oldPcIdx].currentStudentId = "";
+        }
+      }
+      // Allocate new system
+      if (updatedStudent.pcNumber) {
+        const newPcIdx = db.pcs.findIndex((p: any) => p.id === updatedStudent.pcNumber);
+        if (newPcIdx !== -1) {
+          db.pcs[newPcIdx].status = "In-Use";
+          db.pcs[newPcIdx].currentStudentId = updatedStudent.id;
+        }
+      }
+    }
+
+    db.students[idx] = updatedStudent;
+    writeDB(db);
+    res.json(updatedStudent);
+  } else {
+    res.status(404).json({ error: "Student not found" });
+  }
+});
+
+app.delete("/api/students/:id", (req, res) => {
+  const db = readDB();
+  const idx = db.students.findIndex((s: any) => s.id === req.params.id);
+  if (idx !== -1) {
+    const student = db.students[idx];
+    // Free PC if held
+    if (student.pcNumber) {
+      const pcIdx = db.pcs.findIndex((p: any) => p.id === student.pcNumber);
+      if (pcIdx !== -1) {
+        db.pcs[pcIdx].status = "Available";
+        db.pcs[pcIdx].currentStudentId = "";
+      }
+    }
+    db.students.splice(idx, 1);
+    writeDB(db);
+    res.json({ success: true });
+  } else {
+    res.status(404).json({ error: "Student not found" });
+  }
+});
+
+// 4. RECEIPTS
+app.post("/api/receipts", (req, res) => {
+  const db = readDB();
+  const code = Math.floor(Math.random() * 9000 + 1000);
+  const newReceipt = {
+    id: "r-" + Date.now(),
+    receiptNumber: `REC-2026-${code}`,
+    studentId: req.body.studentId,
+    amountPaid: Number(req.body.amountPaid),
+    paymentDate: req.body.paymentDate || new Date().toISOString().split("T")[0],
+    paymentMode: req.body.paymentMode || "Cash",
+    remarks: req.body.remarks || ""
+  };
+  db.receipts.push(newReceipt);
+  writeDB(db);
+  res.json(newReceipt);
+});
+
+// 5. ATTENDANCE (log today's register)
+app.post("/api/attendance", (req, res) => {
+  const db = readDB();
+  const packet = req.body; // Array of items or single item log
+  if (Array.isArray(packet)) {
+    // Clear list of attendance for this date to support overwrites/updates cleanly
+    if (packet.length > 0) {
+      const checkDate = packet[0].date;
+      db.attendance = db.attendance.filter((a: any) => a.date !== checkDate);
+    }
+    packet.forEach((item: any) => {
+      db.attendance.push({
+        id: "a-" + Math.random().toString(36).substr(2, 9),
+        date: item.date,
+        studentId: item.studentId,
+        status: item.status,
+        remarks: item.remarks || ""
+      });
+    });
+  } else {
+    // Prevent duplicate logs for the same student on the same date
+    db.attendance = db.attendance.filter((a: any) => !(a.studentId === packet.studentId && a.date === packet.date));
+    
+    db.attendance.push({
+      id: "a-" + Date.now(),
+      date: packet.date,
+      studentId: packet.studentId,
+      status: packet.status,
+      remarks: packet.remarks || ""
+    });
+  }
+  writeDB(db);
+  res.json({ success: true });
+});
+
+// 5.5 CENTER CLOSED DATES (HOLIDAYS)
+app.post("/api/closed-dates", (req, res) => {
+  const db = readDB();
+  const { date, closed } = req.body;
+  if (!db.closedDates) {
+    db.closedDates = [];
+  }
+  if (closed) {
+    if (!db.closedDates.includes(date)) {
+      db.closedDates.push(date);
+    }
+  } else {
+    db.closedDates = db.closedDates.filter((d: string) => d !== date);
+  }
+  writeDB(db);
+  res.json({ success: true, closedDates: db.closedDates });
+});
+
+// 6. SYSTEMS/LAB PC CONTROLLERS
+app.post("/api/pcs/:id/toggle", (req, res) => {
+  const db = readDB();
+  const pcIdx = db.pcs.findIndex((p: any) => p.id === req.params.id);
+  if (pcIdx !== -1) {
+    const pc = db.pcs[pcIdx];
+    if (pc.status === "Maintenance") {
+      pc.status = "Available";
+    } else {
+      // Clear allocation if any before turning to Maintenance
+      if (pc.currentStudentId) {
+        const studentIdx = db.students.findIndex((s: any) => s.id === pc.currentStudentId);
+        if (studentIdx !== -1) {
+          db.students[studentIdx].pcNumber = "";
+        }
+        pc.currentStudentId = "";
+      }
+      pc.status = "Maintenance";
+    }
+    writeDB(db);
+    res.json(pc);
+  } else {
+    res.status(404).json({ error: "System PC not found" });
+  }
+});
+
+app.post("/api/pcs/:id/allocate", (req, res) => {
+  const db = readDB();
+  const pcId = req.params.id;
+  const { studentId } = req.body;
+  
+  const pcIdx = db.pcs.findIndex((p: any) => p.id === pcId);
+  const studentIdx = db.students.findIndex((s: any) => s.id === studentId);
+
+  if (pcIdx !== -1 && studentIdx !== -1) {
+    const pc = db.pcs[pcIdx];
+    const student = db.students[studentIdx];
+    
+    // Clear student's previous system if any
+    if (student.pcNumber) {
+      const prevPcIdx = db.pcs.findIndex((p: any) => p.id === student.pcNumber);
+      if (prevPcIdx !== -1) {
+        db.pcs[prevPcIdx].status = "Available";
+        db.pcs[prevPcIdx].currentStudentId = "";
+      }
+    }
+
+    // Allocate new
+    pc.status = "In-Use";
+    pc.currentStudentId = student.id;
+    student.pcNumber = pc.id;
+
+    writeDB(db);
+    res.json({ pc, student });
+  } else {
+    res.status(400).json({ error: "Invalid PC Id or Student Id" });
+  }
+});
+
+// Release a student from a PC
+app.post("/api/pcs/:id/release", (req, res) => {
+  const db = readDB();
+  const pcIdx = db.pcs.findIndex((p: any) => p.id === req.params.id);
+  if (pcIdx !== -1) {
+    const pc = db.pcs[pcIdx];
+    const studentId = pc.currentStudentId;
+    if (studentId) {
+      const studentIdx = db.students.findIndex((s: any) => s.id === studentId);
+      if (studentIdx !== -1) {
+        db.students[studentIdx].pcNumber = "";
+      }
+    }
+    pc.currentStudentId = "";
+    pc.status = "Available";
+    writeDB(db);
+    res.json(pc);
+  } else {
+    res.status(404).json({ error: "PC System not found" });
+  }
+});
+
+// 6.5 SALARY ENDPOINTS
+app.get("/api/salaries", (req, res) => {
+  const db = readDB();
+  res.json(db.salaries || []);
+});
+
+app.post("/api/salaries", (req, res) => {
+  const db = readDB();
+  const newSalary = {
+    id: "sal-" + Date.now(),
+    staffName: req.body.staffName || "New Staff",
+    role: req.body.role || "Tutor",
+    amount: Number(req.body.amount) || 0,
+    month: req.body.month || new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' }),
+    paymentDate: req.body.paymentDate || new Date().toISOString().split("T")[0],
+    paymentMode: req.body.paymentMode || "Cash",
+    status: req.body.status || "Pending",
+    remarks: req.body.remarks || ""
+  };
+  db.salaries = db.salaries || [];
+  db.salaries.push(newSalary);
+  writeDB(db);
+  res.json(newSalary);
+});
+
+app.put("/api/salaries/:id", (req, res) => {
+  const db = readDB();
+  db.salaries = db.salaries || [];
+  const idx = db.salaries.findIndex((s: any) => s.id === req.params.id);
+  if (idx !== -1) {
+    db.salaries[idx] = { ...db.salaries[idx], ...req.body };
+    writeDB(db);
+    res.json(db.salaries[idx]);
+  } else {
+    res.status(404).json({ error: "Salary record not found" });
+  }
+});
+
+app.delete("/api/salaries/:id", (req, res) => {
+  const db = readDB();
+  db.salaries = db.salaries || [];
+  const idx = db.salaries.findIndex((s: any) => s.id === req.params.id);
+  if (idx !== -1) {
+    db.salaries.splice(idx, 1);
+    writeDB(db);
+    res.json({ success: true });
+  } else {
+    res.status(404).json({ error: "Salary record not found" });
+  }
+});
+
+// 6.6 TEACHERS REST API
+app.get("/api/teachers", (req, res) => {
+  const db = readDB();
+  res.json(db.teachers || []);
+});
+
+app.post("/api/teachers", (req, res) => {
+  const db = readDB();
+  const newTeacher = {
+    id: "t-" + Date.now(),
+    name: req.body.name || "New Teacher",
+    role: req.body.role || "Instructor",
+    phone: req.body.phone || "",
+    qualification: req.body.qualification || "",
+    monthlySalary: Number(req.body.monthlySalary) || 0,
+    status: req.body.status || "Active"
+  };
+  db.teachers = db.teachers || [];
+  db.teachers.push(newTeacher);
+  writeDB(db);
+  res.json(newTeacher);
+});
+
+app.put("/api/teachers/:id", (req, res) => {
+  const db = readDB();
+  db.teachers = db.teachers || [];
+  const idx = db.teachers.findIndex((t: any) => t.id === req.params.id);
+  if (idx !== -1) {
+    db.teachers[idx] = { ...db.teachers[idx], ...req.body };
+    writeDB(db);
+    res.json(db.teachers[idx]);
+  } else {
+    res.status(404).json({ error: "Teacher record not found" });
+  }
+});
+
+app.delete("/api/teachers/:id", (req, res) => {
+  const db = readDB();
+  db.teachers = db.teachers || [];
+  const idx = db.teachers.findIndex((t: any) => t.id === req.params.id);
+  if (idx !== -1) {
+    db.teachers.splice(idx, 1);
+    writeDB(db);
+    res.json({ success: true });
+  } else {
+    res.status(404).json({ error: "Teacher record not found" });
+  }
+});
+
+// 6.7 TEACHERS ATTENDANCE ENDPOINTS
+app.get("/api/teacher-attendance", (req, res) => {
+  const db = readDB();
+  res.json(db.teacherAttendance || []);
+});
+
+app.post("/api/teacher-attendance", (req, res) => {
+  const db = readDB();
+  const packet = req.body;
+  if (!db.teacherAttendance) {
+    db.teacherAttendance = [];
+  }
+  if (Array.isArray(packet)) {
+    if (packet.length > 0) {
+      const checkDate = packet[0].date;
+      db.teacherAttendance = db.teacherAttendance.filter((a: any) => a.date !== checkDate);
+    }
+    packet.forEach((item: any) => {
+      db.teacherAttendance.push({
+        id: "ta-" + Math.random().toString(36).substr(2, 9),
+        date: item.date,
+        teacherId: item.teacherId,
+        status: item.status,
+        remarks: item.remarks || ""
+      });
+    });
+  }
+  writeDB(db);
+  res.json({ success: true, teacherAttendance: db.teacherAttendance });
+});
+
+
+// 7. MULTI-STATS ENGINE WITH ANALYTICS
+app.get("/api/dashboard-stats", (req, res) => {
+  const db = readDB();
+  
+  const totalStudents = db.students.length;
+  const activeStudents = db.students.filter((s: any) => s.status === "Active").length;
+  const totalCourses = db.courses.length;
+  const totalBatches = db.batches.length;
+  
+  const totalRevenue = db.receipts.reduce((sum: number, r: any) => sum + r.amountPaid, 0);
+  const activeLabPCs = db.pcs.filter((p: any) => p.status === "In-Use").length;
+
+  res.json({
+    totalStudents,
+    activeStudents,
+    totalCourses,
+    totalBatches,
+    totalRevenue,
+    activeLabPCs
+  });
+});
+
+// 8. GEMINI AI API: CERTIFICATE MAKER AND SPECIAL COUNSEL
+// Request dynamic generation using modern gemini-3.5-flash
+app.post("/api/ai/certificate", async (req, res) => {
+  const { studentName, courseName, subjects, grades, attendancePercent } = req.body;
+
+  if (!ai) {
+    // Fast high-quality rule-backed local fallback if API key is not present/mock
+    const mockRating = (grades.theory + grades.practical) / 2 > 85 ? "Excellent" : "Very Good";
+    const recommendation = `Based on high performance in ${subjects[0] || 'Accounting'} and practical exercises, we recommend immediate entry-level web and calculations deployment roles. Good job!`;
+    return res.json({
+      evaluation: `Student ${studentName} successfully demonstrated technical aptitude during the course. Regular attendance rate of ${attendancePercent}% was recorded.`,
+      letter: `Dear Employer,\n\nWe present ${studentName} who completed our master ${courseName} with an overall grading level of ${mockRating}%. We highly vouch for their workspace readiness.\n\nSincerely,\nDirector of Computer Education`,
+      courseCareerMatch: "Information Systems, Spreadsheet Analytics, and Modern IT Services."
+    });
+  }
+
+  try {
+    const prompt = `
+      You are the Academic Director of "ICE Computer Academy". Write a highly professional and encouraging official student career recommendation and technical performance summary.
+      
+      Details:
+      - Student Name: ${studentName}
+      - Course Taken: ${courseName}
+      - Curriculums covered: ${JSON.stringify(subjects)}
+      - Grades obtained: Theory: ${grades.theory}/100, Practical: ${grades.practical}/100, Viva: ${grades.viva}/100
+      - Student Attendance: ${attendancePercent}%
+      
+      Provide a response strictly in JSON format. The response should contain exactly these fields:
+      - "evaluation": A precise 2-3 sentence technical evaluation of the student's mastery, noting their attendance and practical expertise.
+      - "letter": A beautifully worded, formal Letter of Recommendation that the student can present to prospective software / accounts employers, highlighting their readiness. Mentioning actual key topics they learned like ${subjects.slice(0, 3).join(", ")}.
+      - "courseCareerMatch": A list of 3-4 suitable career roles (e.g. Accounts Executive, Frontend UI Developer, IT Operations Assistant) that match this student profile and skills.
+    `;
+
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json"
+      }
+    });
+
+    const textOutput = response.text || "{}";
+    res.json(JSON.parse(textOutput));
+  } catch (error: any) {
+    console.error("Gemini certificate helper failed:", error);
+    res.status(500).json({ error: "Failed to generate recommendation via AI. Please check server logs." });
+  }
+});
+
+// Career Counselor AI Chat API
+app.post("/api/ai/counsel", async (req, res) => {
+  const { query, studentContext } = req.body;
+
+  if (!ai) {
+    return res.json({
+      answer: "The AI Counselor is currently in Offline Mode. However, for computer students, practicing typing speed to 40+ WPM and learning essential coding tools (Excel formulas, Python loops, CSS layouts) are the best pathways to entry jobs!"
+    });
+  }
+
+  try {
+    const prompt = `
+      You are "Sir Dev", the resident AI Academic Counselor at ICE Computer Academy. Provide immediate, friendly, and practical guidance in English (with brief hindi/hinglish friendly vibes like "Aap", "Bhai" if requested, but professional) to computer/IT students.
+      
+      Student context:
+      ${studentContext ? JSON.stringify(studentContext) : "A prospective computer class student looking for a suitable IT path."}
+      
+      Student Query: "${query}"
+      
+      Give a direct, realistic 3-paragraph advice that is incredibly motivating and focuses strictly on career readiness, online platforms, coding tools, and job market updates.
+    `;
+
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: prompt,
+    });
+
+    res.json({ answer: response.text });
+  } catch (error: any) {
+    console.error("Counsel AI error:", error);
+    res.status(500).json({ error: "AI Counseling query failed." });
+  }
+});
+
+// Configure Vite and static assets
+async function startServer() {
+  if (process.env.NODE_ENV !== "production") {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    // Support Express v4 wildcard safely
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`ICE Computer Academy Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

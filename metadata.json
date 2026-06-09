@@ -1,0 +1,6 @@
+{
+  "name": "ICE Computer Chauri Chaura",
+  "description": "Premium student portal, batch scheduler, and accounts ledger ERP system for Information Computer Education (ICE) academies.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
